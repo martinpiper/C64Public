@@ -1,0 +1,362 @@
+; Optional decoder for unchanged LZMPi -cu streams.
+; Uses DecompressionUVars.a and the same entry point/macros as DecompressionU.a.
+; Keep in writable RAM: the match source address is self-modifying.
+; Larger than the compact decoder; does NOT fit TestDecompression4U.a's
+; $f8-$1f6 relocation area. Use a separate loader/code area instead.
+
+RNXPCompressionDecompressU
+!ifndef RNXPCompressionDecompressU_avoidTempInit {
+	ldy	#-1
+	sty	RNXPCompressionDecompress_TempOffset+0
+	sty	RNXPCompressionDecompress_TempOffset+1
+	iny
+	sty	RNXPCompressionDecompress_TempWord1+1
+} else {
+	ldy	#0
+}
+	ldx	#$40
+
+.nextCommand
+	txa
+	asl
+	+lbcc .copyLiterals
+
+.copyWithNewOffset
+	; Inline the common offset-high value 1 (distances 1-128).
+	asl
+	bcc	.offsetHighData
+	beq	.offsetHighRefill
+.offsetHighOne
+	tax
+	lda	#$ff
+	sta	RNXPCompressionDecompress_TempOffset+1
+	bne	.readOffsetLow
+.offsetHighRefill
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	+MIncZPAddrWord RNXPCompressionDecompress_GetBytesmAddr
+	rol
+	bcs	.offsetHighOne
+	jsr	.getPackedValueWordInit
+	jmp	.offsetHighReady
+.offsetHighData
+	jsr	.getPackedValueDataInit
+.offsetHighReady
+	lda	RNXPCompressionDecompress_TempWord1+1
+	beq	.offsetOneByte
+	cmp	#2	; COMPU_EOD = 512
+	beq	.reachedEndOfFile
+	tya
+	sec
+	sbc	RNXPCompressionDecompress_TempWord1+0
+	sta	RNXPCompressionDecompress_TempOffset+1
+	tya
+	sbc	RNXPCompressionDecompress_TempWord1+1
+	ror
+	ror	RNXPCompressionDecompress_TempOffset+1
+	; Only a long offset can leave a nonzero packed high byte.
+	sty	RNXPCompressionDecompress_TempWord1+1
+	jmp	.readOffsetLow
+
+.offsetOneByte
+	; The negative offset high byte is $80-$ff for packed values 1-255.
+	tya
+	sbc	RNXPCompressionDecompress_TempWord1+0
+	lsr
+	ora	#$80
+	sta	RNXPCompressionDecompress_TempOffset+1
+
+.readOffsetLow
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	+MIncZPAddrWord RNXPCompressionDecompress_GetBytesmAddr
+	ror
+	sta	RNXPCompressionDecompress_TempOffset+0
+
+	bcs	.copyTwoBytes
+	txa
+	jsr	.getPackedValueDataInit
+	lda	RNXPCompressionDecompress_TempWord1+0
+	eor	#$ff
+
+.copyToPageAddress
+	tay
+	eor	#$ff
+	adc	RNXPCompressionDecompress_WriteBytesmAddr+0
+	sta	RNXPCompressionDecompress_WriteBytesmAddr+0
+	bcs	.notHighPage1
+	dec	RNXPCompressionDecompress_WriteBytesmAddr+1
+.notHighPage1
+	clc
+	adc	RNXPCompressionDecompress_TempOffset+0
+	sta	.smcopyFromAddr+0
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+1
+	adc	RNXPCompressionDecompress_TempOffset+1
+	sta	.smcopyFromAddr+1
+	cpy	#256-16
+	bcc	.longMatch
+
+.smcopyFromAddr = *+1
+.copyFromAddr
+	lda	$1234,y
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+	bne	.copyFromAddr
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+	lda	RNXPCompressionDecompress_TempWord1+1
+	+lobeq .nextCommand
+	dec	RNXPCompressionDecompress_TempWord1+1
+	inc	.smcopyFromAddr+1
+.longMatch
+	jmp	.copyLongMatch
+
+.reachedEndOfFile
+!ifdef RNXPCompressionDecompress_ExitCodeDefined {
+	+RNXPCompressionDecompress_ExitCode
+} else {
+	rts
+}
+
+.copyTwoBytes
+	clc
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+0
+	adc	RNXPCompressionDecompress_TempOffset+0
+	sta	.twoByteSource+1
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+1
+	adc	RNXPCompressionDecompress_TempOffset+1
+	sta	.twoByteSource+2
+.twoByteSource
+	lda	$1234,y
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+	cpy	#2
+	bne	.twoByteSource
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+0
+	adc	#1	; CPY left carry set
+	sta	RNXPCompressionDecompress_WriteBytesmAddr+0
+	bcc	.twoBytesDone
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+.twoBytesDone
+	ldy	#0
+	jmp	.nextCommand
+
+.copyLiterals
+	; Avoid the gamma call, stack save and counted loop for one literal.
+	asl
+	bcc	.literalLengthData
+	beq	.literalLengthRefill
+.singleLiteral
+	tax
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	inc+1 RNXPCompressionDecompress_GetBytesmAddr+0
+	bne	.singleLiteralSourceReady
+	+RNXPCompressionIncBorder_A
+	inc+1 RNXPCompressionDecompress_GetBytesmAddr+1
+.singleLiteralSourceReady
+	+MIncZPAddrWord RNXPCompressionDecompress_WriteBytesmAddr
+	txa
+.literalsDone
+	asl
+	+lobcs .copyWithNewOffset
+	asl
+	bcc	.repeatLengthData
+	beq	.repeatLengthRefill
+.repeatLengthOne
+	tax
+	jmp	.copyOneByte
+.repeatLengthRefill
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	+MIncZPAddrWord RNXPCompressionDecompress_GetBytesmAddr
+	rol
+	bcs	.repeatLengthOne
+	jsr	.getPackedValueWordInit
+	jmp	.repeatLengthReady
+.repeatLengthData
+	jsr	.getPackedValueDataInit
+.repeatLengthReady
+	tya
+	sbc	RNXPCompressionDecompress_TempWord1+0
+	sec
+	+lobne .copyToPageAddress
+	dec	RNXPCompressionDecompress_TempWord1+1
+	jmp	.copyToPageAddress
+
+.literalLengthRefill
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	+MIncZPAddrWord RNXPCompressionDecompress_GetBytesmAddr
+	rol
+	bcs	.singleLiteral
+	jsr	.getPackedValueWordInit
+	jmp	.copyIndexedLiterals
+.literalLengthData
+	jsr	.getPackedValueDataInit
+	jmp	.copyIndexedLiterals
+
+; A holds the shifted bit buffer. Both initializers return it in X with C set.
+.getPackedValueWordInit
+	ldx	#1
+	stx	RNXPCompressionDecompress_TempWord1+0
+	jmp	.getPackedValueWord
+
+.getPackedValueDataInit
+	; Seed gamma decoding only when the token actually needs a packed value.
+	ldx	#1
+	stx	RNXPCompressionDecompress_TempWord1+0
+.getPackedValueData
+	asl
+	rol	RNXPCompressionDecompress_TempWord1+0
+	asl
+	bcc	.getPackedValueData
+	bne	.getPackedValueDone
+.getPackedValueNextInStream
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	+MIncZPAddrWord RNXPCompressionDecompress_GetBytesmAddr
+	rol
+	bcs	.getPackedValueDone
+.getPackedValueWord
+	asl
+	rol	RNXPCompressionDecompress_TempWord1+0
+	rol	RNXPCompressionDecompress_TempWord1+1
+	asl
+	bcc	.getPackedValueWord
+	beq	.getPackedValueNextInStream
+.getPackedValueDone
+	tax
+	rts
+
+.copyOneByte
+	clc
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+0
+	adc	RNXPCompressionDecompress_TempOffset+0
+	sta	.oneByteSource+1
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+1
+	adc	RNXPCompressionDecompress_TempOffset+1
+	sta	.oneByteSource+2
+.oneByteSource
+	lda	$1234
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	+MIncZPAddrWord RNXPCompressionDecompress_WriteBytesmAddr
+	jmp	.nextCommand
+
+.copyIndexedLiterals
+	; Copy full indexed pages first, then advance the pointers by the tail.
+	lda	RNXPCompressionDecompress_TempWord1+1
+	beq	.literalTail
+.literalPage
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+	bne	.literalPage
+	+RNXPCompressionIncBorder_A
+	inc	RNXPCompressionDecompress_GetBytesmAddr+1
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+	dec	RNXPCompressionDecompress_TempWord1+1
+	bne	.literalPage
+.literalTail
+	lda	RNXPCompressionDecompress_TempWord1+0
+	beq	.literalPointersDone
+.literalTailByte
+	lda	(RNXPCompressionDecompress_GetBytesmAddr),y
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+	cpy	RNXPCompressionDecompress_TempWord1+0
+	bne	.literalTailByte
+	tya
+	clc
+	adc	RNXPCompressionDecompress_GetBytesmAddr+0
+	sta	RNXPCompressionDecompress_GetBytesmAddr+0
+	bcc	.literalInputReady
+	+RNXPCompressionIncBorder_A
+	inc	RNXPCompressionDecompress_GetBytesmAddr+1
+.literalInputReady
+	tya
+	clc
+	adc	RNXPCompressionDecompress_WriteBytesmAddr+0
+	sta	RNXPCompressionDecompress_WriteBytesmAddr+0
+	bcc	.literalOutputReady
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+.literalOutputReady
+	ldy	#0
+.literalPointersDone
+	txa
+	jmp	.literalsDone
+
+.copyLongMatch
+	lda	RNXPCompressionDecompress_TempOffset+0
+	and	RNXPCompressionDecompress_TempOffset+1
+	cmp	#$ff
+	beq	.fillLongMatch
+	lda	.smcopyFromAddr+1
+	; Patch both copies once; entering the second handles an odd byte count.
+	sta	.matchLoadFirst+2
+	sta	.matchLoadSecond+2
+	lda	.smcopyFromAddr+0
+	sta	.matchLoadFirst+1
+	sta	.matchLoadSecond+1
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+0
+	sta	.matchStoreFirst+1
+	sta	.matchStoreSecond+1
+	lda	RNXPCompressionDecompress_WriteBytesmAddr+1
+	sta	.matchStoreFirst+2
+	sta	.matchStoreSecond+2
+	tya
+	lsr
+	bcs	.matchLoadSecond
+.matchLoadFirst
+	lda	$1234,y
+.matchStoreFirst
+	sta	$1234,y
+	iny
+.matchLoadSecond
+	lda	$1234,y
+.matchStoreSecond
+	sta	$1234,y
+	iny
+	bne	.matchLoadFirst
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+	lda	RNXPCompressionDecompress_TempWord1+1
+	beq	.matchDone
+	dec	RNXPCompressionDecompress_TempWord1+1
+	inc	.matchLoadFirst+2
+	inc	.matchLoadSecond+2
+	inc	.matchStoreFirst+2
+	inc	.matchStoreSecond+2
+	jmp	.matchLoadFirst
+.matchDone
+	jmp	.nextCommand
+
+.fillLongMatch
+	; A match at distance one repeats the same byte, even across pages.
+	lda	.smcopyFromAddr+1
+	sta	.fillLoad+2
+	lda	.smcopyFromAddr+0
+	sta	.fillLoad+1
+	tya
+	lsr
+.fillLoad
+	lda	$1234,y
+	sta	.fillValue+1
+	bcs	.fillSecond
+.fillFirst
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+.fillSecond
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+	bne	.fillFirst
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+	lda	RNXPCompressionDecompress_TempWord1+1
+	beq	.matchDone
+.fillValue
+	lda	#0
+.fillPage
+	; Y starts at zero here; eight stores divide a full page evenly.
+!for .byte, 8 {
+	sta	(RNXPCompressionDecompress_WriteBytesmAddr),y
+	iny
+}
+	bne	.fillPage
+	inc	RNXPCompressionDecompress_WriteBytesmAddr+1
+	dec	RNXPCompressionDecompress_TempWord1+1
+	bne	.fillPage
+	jmp	.nextCommand
+

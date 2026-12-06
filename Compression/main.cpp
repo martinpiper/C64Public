@@ -87,6 +87,9 @@ using namespace RNReplicaNet::RNXPCompression;
 
 u32 sStartOfBASIC = 0x801;
 
+u8 input[0x800000];
+u8 output[0x800000];
+
 int main(int argc,char **argv)
 {
 	int machineMemoryTop = 0x10000;
@@ -102,6 +105,8 @@ int main(int argc,char **argv)
 			" -ce <input file> <outfile file> [offset from the start of the file]\n"
 			"To use LZMPiU mode (Better compression, slightly more complex decompression) then use:"
 			" -cu <input file> <outfile file> [offset from the start of the file]\n"
+			" -cuf <input file> <outfile file> [offset from the start of the file]\n"
+			"   Favours faster C64 decompression at the cost of larger files. Uses the same U format (-du).\n"
 			"To use LZMPiV mode (Better compression, much slower and more complex decompression) then use:"
 			" -cv <input file> <outfile file> [offset from the start of the file]\n"
 			" The -c64 with vh option will use $600 of tables at $fa00, whereas the v option will use tables at $200. When using vh, the top most memory address is reduced appropriately. The vh option allows meory to be used starting from $200, the v option allows memory to be used starting from $800.\n"
@@ -139,8 +144,6 @@ int main(int argc,char **argv)
 		exit(-1);
 	}
 
-	u8 input[65536];
-	u8 output[73728];
 	int offset = 0;
 	int wantedLength = 0;
 	bool outputC64Header = false;
@@ -468,7 +471,7 @@ int main(int argc,char **argv)
 		fseek(fp,offset,SEEK_SET);
 	}
 
-	u16 inputSize = fread(input,1,sizeof(input),fp);
+	int inputSize = fread(input,1,sizeof(input),fp);
 
 	if (wantedLength)
 	{
@@ -481,14 +484,30 @@ int main(int argc,char **argv)
 
 	printf("End address = $%04x\n",endAddress);
 
-	int adjust = endAddress - 0xfffa;
-	if (adjust > 0)
+	// Adjust the end address length for -c64 option
+	if (isC64Mode)
 	{
-		inputSize -= adjust;
-		endAddress = (int)loadC64Code+(int)inputSize;
-		printf("New end address = $%04x adjusted by $%x\n",endAddress , adjust);
+		int adjust = endAddress - 0xfffa;
+		if (adjust > 0)
+		{
+			inputSize -= adjust;
+			endAddress = (int)loadC64Code+(int)inputSize;
+			printf("New end address = $%04x adjusted by $%x\n",endAddress , adjust);
+		}
 	}
 
+	u16 inputSizeWrite = (u16) inputSize;
+	const bool cutMode = argv[1][1] == 'c' && argv[1][2] == 'u' && argv[1][3] == 't';
+	u32 outSize;
+	if (argv[1][1] == 'c' && useCompressionU && !cutMode)
+	{
+		CompressionU comp;
+		if (comp.Compress(input,inputSize,output,&outSize,compressionLevel,argv[1][3] == 'f') != GBA_E_OK)
+		{
+			printf("Input cannot be compressed in U mode\n");
+			return -1;
+		}
+	}
 
 	printf("Opening '%s' for writing...\n",argv[3]);
 	fp = fopen(argv[3],"wb");
@@ -503,7 +522,7 @@ int main(int argc,char **argv)
 	if (argv[1][1] == 'c')
 	{
 		// -cut
-		if (argv[1][2] == 'u' && argv[1][3] == 't')
+		if (cutMode)
 		{
 			fwrite(input , 1 , inputSize , fp);
 			fclose(fp);
@@ -529,7 +548,7 @@ int main(int argc,char **argv)
 		{
 			if (!doNotOutputOriginalSize)
 			{
-				fwrite(&inputSize,1,sizeof(inputSize),fp);
+				fwrite(&inputSizeWrite,1,sizeof(inputSizeWrite),fp);
 			}
 			if (outputOriginalLoadAddress)
 			{
@@ -538,27 +557,21 @@ int main(int argc,char **argv)
 			}
 		}
 
-		u32 outSize;
 		u32 outBitSize;
 		int bestBits = 0;
 #if 1
 		// For now we will always use one escape bit because it seems to consistently generate
 		// the best results.
-		if (useCompressionU)
-		{
-			CompressionU comp;
-			comp.Compress(input,inputSize,output,&outSize,compressionLevel);
-		}
-		else if (useCompressionV)
+		if (!useCompressionU && useCompressionV)
 		{
 			CompressionV comp;
 			comp.Compress(input,inputSize,output,&outSize,compressionLevel);
 		}
-		else if (useRLE)
+		else if (!useCompressionU && useRLE)
 		{
 			TestRLEPack(input,inputSize,output,&outSize);
 		}
-		else
+		else if (!useCompressionU)
 		{
 			int outBitSizeTrue;
 			int outBitSizeFalse;
@@ -1647,7 +1660,7 @@ int main(int argc,char **argv)
 
 			if (useRLE)
 			{
-				fwrite(&inputSize,1,sizeof(inputSize),fp);
+				fwrite(&inputSizeWrite,1,sizeof(inputSizeWrite),fp);
 			}
 		}
 

@@ -46,6 +46,7 @@ typedef struct _CompressionU_compressor
 	int mBlockSize;
 	int mMaxOffset;
 	int mMaxArrivalsByIndex;
+	bool mFavorSpeed;
 	const unsigned char* mpData;
 } CompressionU_compressor;
 
@@ -467,6 +468,9 @@ static void CompressionU_optimizeForward(CompressionU_compressor* pCompressor, c
 	const int nMaxArrivalsPerPosition = pCompressor->mMaxArrivalsByIndex;
 	CompressionU_arrival* mArrival = pCompressor->mArrival;
 	const int* rle_len = (const int*)pCompressor->mIntervals;
+	// In speed mode a packed bit costs 24 estimated 6510 cycles.
+	const bool favorSpeed = pCompressor->mFavorSpeed;
+	const int bitWeight = favorSpeed ? 24 : 1;
 	CompressionU_arrival* cur_arrival;
 	int i;
 
@@ -503,7 +507,9 @@ static void CompressionU_optimizeForward(CompressionU_compressor* pCompressor, c
 		for (j = 0; j < nArrivalsPerPosition && cur_arrival[j].mFromSlot; j++)
 		{
 			const int numLiterals = cur_arrival[j].mNumLiterals + 1;
-			const int nCodingChoiceCost = cur_arrival[j].mCost + 8 /* for the literal */ + (((numLiterals & (numLiterals - 1)) == 0) ? 2 : 0);
+			const int extraBits = (numLiterals & (numLiterals - 1)) == 0 ? 2 : 0;
+			const int literalCycles = favorSpeed ? 19 + (numLiterals == 1 ? 29 : numLiterals == 2 ? 10 : 0) + 9 * extraBits : 0;
+			const int nCodingChoiceCost = cur_arrival[j].mCost + bitWeight * (8 + extraBits) + literalCycles;
 			const int nScore = cur_arrival[j].mScore + 1;
 			const int nRepOffset = cur_arrival[j].mRepIndex;
 
@@ -666,8 +672,9 @@ static void CompressionU_optimizeForward(CompressionU_compressor* pCompressor, c
 
 			if (nNonRepMatchArrivalIdx >= 0)
 			{
-				// Literals have a cost impact
-				const int nNoRepmatchOffsetCost = cur_arrival[nNonRepMatchArrivalIdx].mCost + OFFSET_COST(matchOffset);
+				const int offsetBits = OFFSET_COST(matchOffset);
+				const int offsetCycles = favorSpeed ? 62 + (matchOffset > 128 ? 21 : 0) + 9 * (offsetBits - 8) : 0;
+				const int nNoRepmatchOffsetCost = cur_arrival[nNonRepMatchArrivalIdx].mCost + bitWeight * offsetBits + offsetCycles;
 				const int nNoRepmatchScore = cur_arrival[nNonRepMatchArrivalIdx].mScore + 3;
 
 				// Insert candidate
@@ -684,7 +691,8 @@ static void CompressionU_optimizeForward(CompressionU_compressor* pCompressor, c
 				{
 					CompressionU_arrival* pDestSlots = &cur_arrival[k * nMaxArrivalsPerPosition];
 					const int nMatchLenCost = CompressionU_getMatchLenSizeNoRep(k) + TOKEN_SIZE;
-					const int nCodingChoiceCost = nMatchLenCost + nNoRepmatchOffsetCost;
+					const int matchCycles = favorSpeed ? 15 * k + (k > 2 ? 13 : 0) + 9 * (nMatchLenCost - 2) : 0;
+					const int nCodingChoiceCost = bitWeight * nMatchLenCost + nNoRepmatchOffsetCost + matchCycles;
 
 					if (nCodingChoiceCost < pDestSlots[nArrivalsPerPosition - 2].mCost ||
 						(nCodingChoiceCost == pDestSlots[nArrivalsPerPosition - 2].mCost &&
@@ -771,6 +779,7 @@ static void CompressionU_optimizeForward(CompressionU_compressor* pCompressor, c
 				for (k = nStartingMatchLen; k <= (nOverallMaxRepLen < matchLen ? nOverallMaxRepLen : matchLen); k++)
 				{
 					const int nMatchLenCost = CompressionU_getMatchLenSizeRep(k) + TOKEN_SIZE;
+					const int matchCycles = favorSpeed ? (k == 1 ? 36 : 52) + 15 * k + 9 * (nMatchLenCost - 2) : 0;
 					CompressionU_arrival* pDestSlots = &cur_arrival[k * nMaxArrivalsPerPosition];
 					int nCurRepMatchArrival;
 
@@ -778,7 +787,7 @@ static void CompressionU_optimizeForward(CompressionU_compressor* pCompressor, c
 					{
 						if (nRepMatchArrivalIdx[nCurRepMatchArrival + 1] >= k)
 						{
-							const int nRepCodingChoiceCost = cur_arrival[j].mCost + nMatchLenCost;
+							const int nRepCodingChoiceCost = cur_arrival[j].mCost + bitWeight * nMatchLenCost + matchCycles;
 							const int nScore = cur_arrival[j].mScore + 2;
 							const int nRepOffset = cur_arrival[j].mRepIndex;
 
@@ -1570,6 +1579,8 @@ static int CompressionU_writeBlock(CompressionU_compressor* pCompressor, const u
 				// Ensure the command code for all other literals is written
 				nIsFirstCommand = 0;
 
+//				printf("numLiterals=%d\n", numLiterals);
+
 				nOutOffset = CompressionU_writeNormalPackedValue(pOutData, nOutOffset, nMaxOutDataSize, numLiterals, nCurBitsOffset, nCurBitShift);
 				if (nOutOffset < 0) return -1;
 
@@ -1644,6 +1655,8 @@ static int CompressionU_writeBlock(CompressionU_compressor* pCompressor, const u
 			nOutOffset = CompressionU_writeDataBit(pOutData, nOutOffset, nMaxOutDataSize, 0 /* literals follow */, nCurBitsOffset, nCurBitShift);
 			if (nOutOffset < 0) return -1;
 		}
+
+//		printf("numLiterals=%d\n", numLiterals);
 
 		nOutOffset = CompressionU_writeNormalPackedValue(pOutData, nOutOffset, nMaxOutDataSize, numLiterals, nCurBitsOffset, nCurBitShift);
 		if (nOutOffset < 0) return -1;
@@ -2018,7 +2031,7 @@ static int CompressionU_compressorShrinkBlockExhaustive(CompressionU_compressor*
 	return nCompressedSize;
 }
 
-size_t CompressionU_compress(const unsigned char* pInputData, unsigned char* pOutBuffer, const size_t nInputSize, const size_t nMaxOutBufferSize)
+static size_t CompressionU_compress(const unsigned char* pInputData, unsigned char* pOutBuffer, const size_t nInputSize, const size_t nMaxOutBufferSize, bool favorSpeed)
 {
 	CompressionU_compressor compressor;
 	const int nBlockSize = (nInputSize < BLOCK_SIZE) ? ((nInputSize < 1024) ? 1024 : (int)nInputSize) : BLOCK_SIZE;
@@ -2029,6 +2042,7 @@ size_t CompressionU_compress(const unsigned char* pInputData, unsigned char* pOu
 	}
 
 
+	compressor.mFavorSpeed = favorSpeed;
 	int compSize = CompressionU_compressorShrinkBlockExhaustive(&compressor, pInputData, nInputSize, pOutBuffer, nMaxOutBufferSize);
 
 	CompressionU_compressor_destroy(&compressor);
@@ -2056,9 +2070,19 @@ CompressionU::~CompressionU()
 {
 }
 
-int CompressionU::Compress( const u8*src, u32 src_len,u8 *dst, u32 *dst_len,int level)
+int CompressionU::Compress( const u8*src, u32 src_len,u8 *dst, u32 *dst_len,int level, bool favorSpeed)
 {
-	size_t mLength = CompressionU_compress(src, dst, src_len, 0x10000);
+	if (src_len == 0 || src_len > BLOCK_SIZE)
+		return GBA_E_INVALID_ARGUMENT;
+
+	size_t mLength = CompressionU_compress(src, dst, src_len, 0x10000, favorSpeed);
+	if (favorSpeed && mLength == (size_t)-1)
+	{
+		mLength = CompressionU_compress(src, dst, src_len, 0x10000, false);
+	}
+	if (mLength == (size_t)-1)
+		return GBA_E_ERROR;
+
 	*dst_len = (u32) mLength;
-	return 0;
+	return GBA_E_OK;
 }

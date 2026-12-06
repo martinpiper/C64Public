@@ -560,7 +560,7 @@ int Compression::Compress(const u8 *in, u32 inLen,u8 *out, u32 *outLen,int compL
 	u32 curPos = 0;
 	u32 lastDictionaryAddPos = 0;
 
-	mLastMatchPos = FORCE_UNSIGNED(-1);
+	mLastMatchPos = (u32) (-1);
 
 	int estimatedBitsOut = 0;
 
