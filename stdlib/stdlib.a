@@ -295,6 +295,7 @@ CHKIN   = $FFC6
 CHKOUT  = $FFC9
 CHRIN   = $FFCF
 CHROUT  = $FFD2
+CHROUTVector  = $0326
 CIOUT   = $FFA8
 CINT    = $FF81
 CLALL   = $FFE7
@@ -1634,6 +1635,26 @@ RasterLengthNTSCC64		= 520
 	ldy #^.value
 }
 
+!macro MSetSpriteXYCol_A .i , .x , .y , .col {
+	lda #<.x
+	sta VIC2Sprite0X + (.i*2)
+	lda #.y
+	sta VIC2Sprite0Y + (.i*2)
+
+	lda #.col
+	sta VIC2Sprite0Colour + .i
+
+	!if .x >= 256 {
+		lda #(1 << .i)
+		ora VIC2SpriteXMSB
+		sta VIC2SpriteXMSB
+	} else {
+		lda #<(!(1 << .i))
+		and VIC2SpriteXMSB
+		sta VIC2SpriteXMSB
+	}
+}
+
 !macro MSetSpriteXYColFrame_A .i , .x , .y , .col , .frame , .gameScreen {
 	lda #<.x
 	sta VIC2Sprite0X + (.i*2)
@@ -2125,6 +2146,15 @@ RasterLengthNTSCC64		= 520
 !ifdef .addr {
 !if .addr >= IOSPACE {
 !error "Cannot be in the IOSPACE (or above) memory area"
+}
+}
+}
+
+
+!macro MGuardAgainstUpwards .addr , .guarded {
+!ifdef .addr {
+!if .addr > .guarded {
+!error "Cannot be in the memory area"
 }
 }
 }
